@@ -1,0 +1,699 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="color-scheme" content="dark"/>
+<meta name="theme-color" content="#0B0F19"/>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<title>see.tg — аналитика подарков</title>
+<style>
+  :root{
+    --bg:#0B0F19;
+    --card:#151A27;
+    --card-2:#1B2231;
+    --line:#232B3D;
+    --accent:#3A82F7;
+    --accent-soft:#1C2C4C;
+    --text:#F2F5FA;
+    --muted:#8A93A6;
+    --danger:#E5697A;
+    --radius:16px;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .app{max-width:480px;margin:0 auto;min-height:100dvh;display:flex;flex-direction:column}
+  main{flex:1;padding:20px 16px calc(92px + env(safe-area-inset-bottom))}
+  .title{font-size:30px;font-weight:800;letter-spacing:-.5px;margin:6px 0 18px}
+  .title small{display:block;font-size:12.5px;font-weight:500;color:var(--muted);margin-top:5px;letter-spacing:0}
+  svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  button{font-family:inherit}
+
+  /* ---------- пустое состояние поиска ---------- */
+  .hero{background:var(--card);border-radius:20px;padding:34px 22px;text-align:center;margin-bottom:16px}
+  .hero svg{width:34px;height:34px;color:#39435A;margin-bottom:14px}
+  .hero b{display:block;font-size:17px;margin-bottom:6px}
+  .hero span{color:var(--muted);font-size:14px;line-height:1.45}
+
+  /* ---------- поле ввода и кнопка ---------- */
+  .field{position:relative;margin-bottom:12px}
+  .field>svg{position:absolute;left:16px;top:50%;transform:translateY(-50%);width:20px;height:20px;color:var(--muted);pointer-events:none}
+  .field input{
+    width:100%;height:52px;background:var(--card);border:1px solid var(--line);border-radius:14px;
+    color:var(--text);font-size:16px;padding:0 16px 0 46px;outline:none;transition:border-color .15s;
+  }
+  .field input::placeholder{color:#5B6479}
+  .field input:focus{border-color:var(--accent)}
+  .btn-primary{
+    display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:52px;
+    background:var(--accent);color:#fff;border:0;border-radius:14px;font-size:17px;font-weight:700;cursor:pointer;
+  }
+  .btn-primary:active{filter:brightness(.9)}
+  .btn-primary svg{width:20px;height:20px;stroke-width:2.2}
+
+  /* ---------- карточки пользователей ---------- */
+  .results{margin-top:6px}
+  .ucard{display:flex;align-items:center;gap:12px;background:var(--card);border-radius:18px;padding:12px 14px;margin-top:12px;cursor:pointer}
+  .ucard:active{background:var(--card-2)}
+  .ucard .info{flex:1;min-width:0}
+  .ucard .uname{font-weight:700;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ucard .usub{color:var(--muted);font-size:13px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .badge-count{background:var(--accent-soft);color:#6EA8FF;font-weight:700;font-size:13px;padding:6px 11px;border-radius:12px;white-space:nowrap}
+  .ava-fallback{display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;user-select:none}
+
+  /* ---------- статусные блоки ---------- */
+  .skel,.status{display:flex;align-items:center;justify-content:center;gap:10px;background:var(--card);border-radius:16px;padding:20px;margin-top:12px;color:var(--muted);font-size:14px;text-align:center}
+  .status.err{color:var(--danger)}
+  .spinner{width:20px;height:20px;border:2.5px solid #2A3244;border-top-color:var(--accent);border-radius:50%;flex:none;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .grid .status,.grid .skel{background:none;grid-column:1/-1}
+
+  /* ---------- экран профиля ---------- */
+  .profile-top{display:flex}
+  .icon-btn{
+    width:40px;height:40px;border-radius:50%;background:var(--card);border:1px solid var(--line);
+    color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none;
+  }
+  .icon-btn svg{width:20px;height:20px;stroke-width:2}
+  .profile-head{text-align:center;padding:6px 0 2px}
+  .ava-lg{width:92px;height:92px;border-radius:50%;object-fit:cover;margin:6px auto 12px;display:block}
+  div.ava-lg{font-size:34px}
+  .pname{font-size:24px;font-weight:800;letter-spacing:-.3px;word-break:break-word}
+  .psub{color:var(--muted);font-size:14px;margin-top:5px}
+  .pid{display:inline-block;margin-top:10px;background:var(--card);color:#AEB7CB;font-size:13px;font-weight:600;padding:5px 11px;border-radius:10px}
+  .pid span{color:#6EA8FF}
+
+  .seg{display:flex;background:var(--card);border-radius:14px;padding:4px;margin:16px 0 12px}
+  .seg button{flex:1;height:40px;border:0;background:transparent;color:var(--muted);font-weight:600;font-size:14.5px;border-radius:11px;cursor:pointer}
+  .seg button.active{background:#232C40;color:var(--text)}
+
+  .chips{display:flex;gap:8px;margin-bottom:12px}
+  .chip{flex:1;height:42px;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:14px;font-weight:600;cursor:pointer}
+  .chip.active{border-color:var(--accent);color:#6EA8FF;background:#16233B}
+
+  .toggle-row{display:flex;align-items:center;gap:12px;padding:13px 16px;margin-bottom:12px}
+  .switch{position:relative;width:46px;height:28px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .slider{position:absolute;inset:0;background:#2A3244;border-radius:999px;transition:.2s;cursor:pointer}
+  .slider::before{content:'';position:absolute;width:22px;height:22px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s}
+  .switch input:checked+.slider{background:var(--accent)}
+  .switch input:checked+.slider::before{transform:translateX(18px)}
+  .toggle-label{font-weight:700;font-size:15px}
+  .hint{color:var(--muted);font-size:12.5px;line-height:1.5;margin:-2px 2px 12px}
+
+  /* ---------- сетка подарков ---------- */
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .tile{position:relative;aspect-ratio:1/1;background:var(--card);border-radius:16px;cursor:pointer;overflow:hidden;display:flex;align-items:center;justify-content:center}
+  .tile:active{background:var(--card-2)}
+  .tile .gimg{width:72%;height:72%;object-fit:contain}
+  .tile .gemoji{font-size:36px}
+  .tile .stars{position:absolute;top:6px;right:6px;background:rgba(5,8,14,.75);font-size:11px;font-weight:700;padding:3px 7px;border-radius:9px;white-space:nowrap}
+  .tile .sender{position:absolute;top:6px;left:6px;width:20px;height:20px;border-radius:50%;object-fit:cover;border:2px solid var(--bg);font-size:10px}
+
+  /* ---------- история ---------- */
+  .hrow{display:flex;gap:12px;align-items:center;background:var(--card);border-radius:14px;padding:11px 12px;margin-bottom:8px;cursor:pointer}
+  .hrow:active{background:var(--card-2)}
+  .hthumb{width:44px;height:44px;border-radius:12px;background:#10141F;display:flex;align-items:center;justify-content:center;font-size:22px;flex:none;overflow:hidden}
+  .hthumb img{width:100%;height:100%;object-fit:contain}
+  .hinfo{flex:1;min-width:0}
+  .htitle{font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hsub{color:var(--muted);font-size:12.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .htext{color:var(--muted);font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tag-hidden{color:#F0B24B;font-size:11px;font-weight:700;border:1px solid rgba(240,178,75,.35);padding:2px 7px;border-radius:8px;flex:none}
+
+  /* ---------- нижняя навигация ---------- */
+  .tabbar{
+    position:fixed;bottom:10px;left:50%;transform:translateX(-50%);width:min(480px,calc(100% - 20px));
+    display:flex;background:rgba(21,26,39,.94);backdrop-filter:blur(12px);border-radius:26px;padding:6px;
+    z-index:40;box-shadow:0 10px 34px rgba(0,0,0,.5);
+  }
+  .tab{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 0;border:0;background:transparent;color:var(--muted);font-size:11px;font-weight:600;border-radius:20px;cursor:pointer}
+  .tab.active{background:#1D2536;color:#5D9BFF}
+  .tab svg{width:22px;height:22px}
+
+  /* ---------- модалка подарка (bottom sheet) ---------- */
+  .backdrop{position:fixed;inset:0;background:rgba(4,6,11,.68);z-index:50;display:flex;align-items:flex-end;justify-content:center;opacity:0;transition:opacity .18s}
+  .backdrop.open{opacity:1}
+  .sheet{width:min(480px,100%);background:#131826;border-radius:20px 20px 0 0;padding:10px 16px calc(20px + env(safe-area-inset-bottom));transform:translateY(28px);transition:transform .18s;position:relative}
+  .backdrop.open .sheet{transform:none}
+  .handle{width:44px;height:4px;border-radius:2px;background:#2A3244;margin:4px auto 12px}
+  .sheet-close{position:absolute;top:14px;left:14px;z-index:2}
+  .sheet-img{height:118px;display:flex;align-items:center;justify-content:center;font-size:60px;margin:6px 0 2px}
+  .sheet-img img{max-height:118px;max-width:55%;object-fit:contain}
+  .sheet-name{text-align:center;font-size:19px;font-weight:800}
+  .sheet-kind{text-align:center;color:var(--muted);font-size:13px;margin:3px 0 14px}
+  .kv{width:100%;border-collapse:collapse;background:var(--card);border-radius:14px;overflow:hidden}
+  .kv td{padding:12px 14px;border-top:1px solid var(--line);font-size:14px;vertical-align:top}
+  .kv tr:first-child td{border-top:0}
+  .kv td:first-child{color:var(--muted);width:36%}
+  .kv .conv{color:var(--muted);font-size:12.5px}
+  .gift-text{background:#10141F;border-radius:12px;padding:12px 14px;font-size:14px;line-height:1.45;margin-top:10px;color:#D7DCE7}
+  .sheet .btn-primary{margin-top:14px;text-decoration:none}
+
+  /* ---------- заглушки вкладок ---------- */
+  .stub{background:var(--card);border-radius:18px;padding:26px 20px;text-align:center;color:var(--muted);font-size:14.5px;line-height:1.5}
+  .stub svg{width:32px;height:32px;color:#39435A;margin-bottom:12px}
+  .stub b{display:block;color:var(--text);font-size:16px;margin-bottom:6px}
+</style>
+</head>
+<body>
+<div class="app">
+  <main>
+    <!-- ==================== ВКЛАДКА: ПОИСК ==================== -->
+    <section class="screen" id="screen-search">
+      <h1 class="title">Поиск</h1>
+      <div class="hero" id="hero-search">
+        <svg viewBox="0 0 24 24"><path d="M4 8h8.6M17.4 8H20M4 16h2.6M11.4 16H20"/><circle cx="15" cy="8" r="2.4"/><circle cx="9" cy="16" r="2.4"/></svg>
+        <b>Найдите пользователя</b>
+        <span>Введите @username или telegram ID —<br/>профиль и подарки появятся здесь.</span>
+      </div>
+      <div class="field">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.5 15.5 20 20"/></svg>
+        <input id="q-search" type="text" placeholder="@username или ID" autocomplete="off" spellcheck="false" autocapitalize="off"/>
+      </div>
+      <button class="btn-primary" id="btn-search">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.5 15.5 20 20"/></svg>
+        Найти
+      </button>
+      <div class="results" id="res-search"></div>
+    </section>
+
+    <!-- ==================== ВКЛАДКА: ВЛАДЕЛЬЦЫ ==================== -->
+    <section class="screen" id="screen-owners" hidden>
+      <h1 class="title">Поиск владельцев</h1>
+      <div class="field">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.5 15.5 20 20"/></svg>
+        <input id="q-owners" type="text" placeholder="telegram id, имя или username" autocomplete="off" spellcheck="false" autocapitalize="off"/>
+      </div>
+      <button class="btn-primary" id="btn-owners">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.5 15.5 20 20"/></svg>
+        Найти
+      </button>
+      <div class="results" id="res-owners"></div>
+    </section>
+
+    <!-- ==================== ВКЛАДКА: ПОЛЕЗНОЕ (заглушка) ==================== -->
+    <section class="screen" id="screen-useful" hidden>
+      <h1 class="title">Полезное</h1>
+      <div class="stub">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.6" height="6.6" rx="1.8"/><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8"/><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8"/><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8"/></svg>
+        <b>Заглушка</b>
+        Лидерборды, флооры, отслеживания и live-лента — не входят в MVP.
+      </div>
+    </section>
+
+    <!-- ==================== ВКЛАДКА: ПРОФИЛЬ (данные из бота) ==================== -->
+    <section class="screen" id="screen-me" hidden>
+      <h1 class="title">Профиль</h1>
+      <div id="me-box">
+        <div class="stub">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.6"/><path d="M5.2 19.4c.9-3.6 3.4-5.6 6.8-5.6s5.9 2 6.8 5.6"/></svg>
+          <b>Профиль</b>
+          Данные пользователя подгружаются из Telegram.
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== ЭКРАН ПРОФИЛЯ ПОЛЬЗОВАТЕЛЯ ==================== -->
+    <section class="screen" id="screen-user" hidden>
+      <div class="profile-top">
+        <button class="icon-btn" id="btn-back" aria-label="Назад">
+          <svg viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg>
+        </button>
+      </div>
+      <div class="profile-head" id="profile-head"></div>
+
+      <div class="seg" id="profile-seg">
+        <button data-pt="gifts" class="active">Подарки</button>
+        <button data-pt="history">История</button>
+      </div>
+
+      <div id="gifts-pane">
+        <div class="chips" id="kind-chips">
+          <button class="chip active" data-kind="regular">Обычные</button>
+          <button class="chip" data-kind="unique">Улучшенные</button>
+        </div>
+        <div class="toggle-row card-toggle">
+          <label class="switch">
+            <input type="checkbox" id="hidden-toggle"/>
+            <span class="slider"></span>
+          </label>
+          <span class="toggle-label">Скрытые</span>
+        </div>
+        <div class="hint" id="hidden-hint" hidden>
+          Показаны подарки, не закреплённые на профиле. Telegram отдаёт их только
+          для собственного аккаунта — у чужих профилей список будет пуст.
+        </div>
+        <div class="grid" id="gift-grid"></div>
+      </div>
+
+      <div id="history-pane" hidden>
+        <div id="history-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== НИЖНЯЯ НАВИГАЦИЯ ==================== -->
+  <nav class="tabbar" id="tabbar">
+    <button class="tab active" data-tab="search">
+      <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.5 15.5 20 20"/></svg>
+      <span>Поиск</span>
+    </button>
+    <button class="tab" data-tab="owners">
+      <svg viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.4"/><path d="M3.8 19c.7-3.4 2.9-5.2 5.2-5.2s4.5 1.8 5.2 5.2"/><circle cx="16.6" cy="9.5" r="2.7"/><path d="M15.9 14.3c2.2.4 3.9 2 4.4 4.7"/></svg>
+      <span>Владельцы</span>
+    </button>
+    <button class="tab" data-tab="useful">
+      <svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.6" height="6.6" rx="1.8"/><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8"/><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8"/><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8"/></svg>
+      <span>Полезное</span>
+    </button>
+    <button class="tab" data-tab="me">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.6"/><path d="M5.2 19.4c.9-3.6 3.4-5.6 6.8-5.6s5.9 2 6.8 5.6"/></svg>
+      <span>Профиль</span>
+    </button>
+  </nav>
+</div>
+
+<!-- ==================== МОДАЛКА ПОДАРКА ==================== -->
+<div class="backdrop" id="sheet" hidden>
+  <div class="sheet">
+    <div class="handle"></div>
+    <button class="icon-btn sheet-close" id="sheet-close" aria-label="Закрыть">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+    <div id="sheet-body"></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+/* ================= утилиты ================= */
+const $  = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+));
+
+const fmtNum = (n) => (n == null ? '0' : Number(n).toLocaleString('ru-RU'));
+
+function fmtDate(unix) {
+  if (!unix) return '—';
+  const d = new Date(unix * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${String(d.getFullYear()).slice(-2)}`;
+}
+
+const hueOf = (id) => Math.abs(Number(id) * 47) % 360;
+
+function avatarHTML(u, cls) {
+  if (u.photo) return `<img class="${cls}" src="${esc(u.photo)}" alt="">`;
+  const letter = esc((u.name || '?').trim().charAt(0).toUpperCase() || '?');
+  return `<div class="${cls} ava-fallback" style="background:hsl(${hueOf(u.id)} 45% 42%)">${letter}</div>`;
+}
+
+const skelHTML   = (t) => `<div class="skel"><div class="spinner"></div>${esc(t)}</div>`;
+const statusHTML = (t) => `<div class="status">${esc(t)}</div>`;
+const errHTML    = (t) => `<div class="status err">${esc(t)}</div>`;
+
+/* ================= состояние ================= */
+const state = {
+  tab: 'search',       // активная вкладка таббара
+  returnTab: 'search', // куда возвращаться по «Назад» из профиля
+  payload: null,       // последний загруженный профиль {user, counts, gifts}
+  query: null,         // запрос, по которому получен payload
+  ptab: 'gifts',       // подарки | история
+  kind: 'regular',     // обычные | улучшенные
+  hiddenOn: false,     // тумблер «Скрытые»
+};
+
+let visibleList = []; // подарки, отрисованные в сетке
+let historyList = []; // записи истории
+
+/* ================= нижняя навигация ================= */
+function switchTab(t) {
+  state.tab = t;
+  $$('.screen').forEach((s) => { s.hidden = true; });
+  $('#screen-' + t).hidden = false;
+  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+  if (t === 'me') loadMe();
+}
+$('#tabbar').addEventListener('click', (e) => {
+  const b = e.target.closest('.tab');
+  if (b) switchTab(b.dataset.tab);
+});
+
+/* ================= поиск пользователей ================= */
+function bindSearch(tabName) {
+  const input = $('#q-' + tabName);
+  const btn = $('#btn-' + tabName);
+  const run = () => runSearch(tabName, input.value);
+  btn.addEventListener('click', run);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+}
+
+async function runSearch(tabName, raw) {
+  const q = (raw || '').trim();
+  const box = $('#res-' + tabName);
+  if (!q) { box.innerHTML = statusHTML('Введите @username или ID'); return; }
+  $('#hero-search').hidden = true;
+  box.innerHTML = skelHTML('Ищем владельца…');
+  try {
+    const res = await fetch('/api/user/' + encodeURIComponent(q));
+    const data = await res.json();
+    if (!data.ok) {
+      box.innerHTML = errHTML(data.message || 'Не удалось получить данные');
+      return;
+    }
+    box.innerHTML = '';
+    box.appendChild(userCardEl(data));
+  } catch (_) {
+    box.innerHTML = errHTML('Сервер недоступен');
+  }
+}
+
+function userCardEl(payload) {
+  const u = payload.user;
+  const el = document.createElement('div');
+  el.className = 'ucard';
+  el.innerHTML = `
+    ${avatarHTML(u, 'ava')}
+    <div class="info">
+      <div class="uname">${esc(u.name)}</div>
+      <div class="usub">${u.username ? 'пользователь • @' + esc(u.username) : 'скрытый аккаунт'}</div>
+    </div>
+    <div class="badge-count">${fmtNum(payload.counts && payload.counts.saved)} 🎁</div>`;
+  el.addEventListener('click', () => openProfile(payload));
+  return el;
+}
+
+/* ================= профиль пользователя ================= */
+function openProfile(payload) {
+  state.returnTab = state.tab;
+  state.payload = payload;
+  state.query = payload.user.username || String(payload.user.id);
+  state.ptab = 'gifts';
+  state.kind = 'regular';
+  state.hiddenOn = false;
+  $$('.screen').forEach((s) => { s.hidden = true; });
+  $('#screen-user').hidden = false;
+  $$('.tab').forEach((b) => b.classList.remove('active'));
+  $('#hidden-toggle').checked = false;
+  $('#hidden-hint').hidden = true;
+  renderProfile();
+}
+
+function renderProfile() {
+  const u = state.payload.user;
+  $('#profile-head').innerHTML = `
+    ${avatarHTML(u, 'ava-lg')}
+    <div class="pname">${esc(u.name)}</div>
+    <div class="psub">
+      ${u.username ? 'пользователь • @' + esc(u.username) : 'скрытый аккаунт'}
+      ${u.last_seen ? ' · ' + esc(u.last_seen) : ''}
+    </div>
+    <div class="pid">ID <span>${esc(String(u.id))}</span></div>`;
+
+  $$('#profile-seg button').forEach((b) => b.classList.toggle('active', b.dataset.pt === state.ptab));
+  $('#gifts-pane').hidden = state.ptab !== 'gifts';
+  $('#history-pane').hidden = state.ptab !== 'history';
+  $$('#kind-chips .chip').forEach((c) => c.classList.toggle('active', c.dataset.kind === state.kind));
+  renderGifts();
+  renderHistory();
+}
+
+/* ================= вкладка «Подарки» ================= */
+function sourceGifts() {
+  const g = (state.payload && state.payload.gifts) || {};
+  return state.hiddenOn ? (g.hidden || []) : (g.saved || []);
+}
+
+function renderGifts() {
+  const grid = $('#gift-grid');
+  if (state.hiddenOn && state.payload.gifts.hidden == null) {
+    grid.innerHTML = skelHTML('Запрашиваем скрытые подарки…');
+    return;
+  }
+  const list = sourceGifts().filter((g) => state.kind === 'unique' ? g.kind === 'unique' : g.kind !== 'unique');
+  visibleList = list;
+  if (!list.length) {
+    grid.innerHTML = statusHTML('Подарков пока нет');
+    return;
+  }
+  grid.innerHTML = list.map(tileHTML).join('');
+}
+
+function tileHTML(g, i) {
+  const from = g.from || {};
+  let sender = '';
+  if (from.id) {
+    sender = from.avatar
+      ? `<img class="sender" src="${esc(from.avatar)}" alt="">`
+      : `<div class="sender ava-fallback" style="background:hsl(${hueOf(from.id)} 45% 42%)">${esc((from.name || '?').charAt(0).toUpperCase())}</div>`;
+  }
+  const media = g.img
+    ? `<img class="gimg" src="${esc(g.img)}" alt="" loading="lazy">`
+    : `<div class="gemoji">${esc(g.emoji || (g.kind === 'unique' ? '✨' : '🎁'))}</div>`;
+  const stars = g.stars != null ? `⭐ ${fmtNum(g.stars)}` : '✨';
+  return `
+    <div class="tile" data-idx="${i}">
+      ${media}
+      <span class="stars">${stars}</span>
+      ${sender}
+    </div>`;
+}
+
+$('#gift-grid').addEventListener('click', (e) => {
+  const tile = e.target.closest('.tile');
+  if (!tile) return;
+  const g = visibleList[Number(tile.dataset.idx)];
+  if (g) openSheet(g);
+});
+
+$('#kind-chips').addEventListener('click', (e) => {
+  const c = e.target.closest('.chip');
+  if (!c) return;
+  state.kind = c.dataset.kind;
+  $$('#kind-chips .chip').forEach((x) => x.classList.toggle('active', x === c));
+  renderGifts();
+});
+
+/* Тумблер «Скрытые»: воркер вызывается БЕЗ exclude-флагов -> в ответе есть unsaved-подарки */
+$('#hidden-toggle').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  state.hiddenOn = on;
+  $('#hidden-hint').hidden = !on;
+  if (!on) { renderGifts(); return; }
+
+  if (state.payload.gifts.hidden == null) {
+    renderGifts(); // спиннер
+    try {
+      const res = await fetch('/api/user/' + encodeURIComponent(state.query) + '?hidden=1');
+      const data = await res.json();
+      if (data.ok) {
+        state.payload.gifts.hidden = data.gifts.hidden || [];
+        state.payload.counts.hidden = data.counts.hidden;
+      } else {
+        state.payload.gifts.hidden = [];
+        e.target.checked = false; state.hiddenOn = false; $('#hidden-hint').hidden = true;
+        $('#gift-grid').innerHTML = errHTML(data.message || 'Не удалось получить скрытые подарки');
+        return;
+      }
+    } catch (_) {
+      e.target.checked = false; state.hiddenOn = false; $('#hidden-hint').hidden = true;
+      $('#gift-grid').innerHTML = errHTML('Сервер недоступен');
+      return;
+    }
+  }
+  renderGifts();
+});
+
+/* ================= вкладка «История» ================= */
+function renderHistory() {
+  const g = (state.payload && state.payload.gifts) || {};
+  historyList = [...(g.saved || []), ...(g.hidden || [])].sort((a, b) => (b.date || 0) - (a.date || 0));
+  const box = $('#history-list');
+  if (!historyList.length) {
+    box.innerHTML = statusHTML('История пуста');
+    return;
+  }
+  box.innerHTML = historyList.map(hRowHTML).join('');
+}
+
+function hRowHTML(g, i) {
+  const from = g.from || {};
+  const by = from.id ? 'от ' + from.name : 'анонимно';
+  const media = g.img
+    ? `<img src="${esc(g.img)}" alt="">`
+    : esc(g.emoji || (g.kind === 'unique' ? '✨' : '🎁'));
+  const sub = [
+    fmtDate(g.date),
+    g.stars != null ? '⭐ ' + fmtNum(g.stars) : null,
+    from.username ? '@' + from.username : null,
+  ].filter(Boolean).join(' · ');
+  return `
+    <div class="hrow" data-idx="${i}">
+      <div class="hthumb">${media}</div>
+      <div class="hinfo">
+        <div class="htitle">Подарок ${esc(by)}</div>
+        <div class="hsub">${esc(sub)}</div>
+        ${g.text ? `<div class="htext">${esc(g.text)}</div>` : ''}
+      </div>
+      ${g.hidden ? '<span class="tag-hidden">скрытый</span>' : ''}
+    </div>`;
+}
+
+$('#history-list').addEventListener('click', (e) => {
+  const row = e.target.closest('.hrow');
+  if (!row) return;
+  const g = historyList[Number(row.dataset.idx)];
+  if (g) openSheet(g);
+});
+
+/* ================= сегменты Подарки / История ================= */
+$('#profile-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  state.ptab = b.dataset.pt;
+  renderProfile();
+});
+
+/* ================= кнопка «Назад» ================= */
+$('#btn-back').addEventListener('click', () => switchTab(state.returnTab));
+
+/* ================= модалка подарка ================= */
+function openSheet(g) {
+  const from = g.from || {};
+  const owner = state.payload.user;
+  const kindLabel = (g.kind === 'unique' ? 'Улучшенные' : 'Обычные') + (g.hidden ? ' · скрытый' : '');
+  const price = g.stars != null ? '⭐ ' + fmtNum(g.stars) : '—';
+  const conv = g.convert_stars
+    ? ` <span class="conv">(${fmtNum(g.convert_stars)} при продаже)</span>` : '';
+  const media = g.img
+    ? `<img src="${esc(g.img)}" alt="">`
+    : esc(g.emoji || (g.kind === 'unique' ? '✨' : '🎁'));
+  const name = g.kind === 'unique' && g.num ? `${esc(g.name)} №${g.num}` : esc(g.name || 'Подарок');
+
+  let link = null;
+  if (g.slug) link = 'https://t.me/nft/' + g.slug;
+  else if (owner.username) link = 'https://t.me/' + owner.username;
+
+  $('#sheet-body').innerHTML = `
+    <div class="sheet-img">${media}</div>
+    <div class="sheet-name">${name}</div>
+    <div class="sheet-kind">${kindLabel}</div>
+    <table class="kv">
+      <tr><td>Владелец</td><td>${esc(owner.name)}${owner.username ? ' · @' + esc(owner.username) : ''}</td></tr>
+      <tr><td>От кого</td><td>${esc(from.name || 'Скрытый отправитель')}${from.username ? ' · @' + esc(from.username) : ''}</td></tr>
+      <tr><td>Цена</td><td>${price}${conv}</td></tr>
+      <tr><td>Дата</td><td>${fmtDate(g.date)}</td></tr>
+    </table>
+    ${g.text ? `<div class="gift-text">${esc(g.text)}</div>` : ''}
+    ${link ? `<a class="btn-primary" href="${link}" target="_blank" rel="noopener">Открыть в Telegram</a>` : ''}`;
+
+  $('#sheet').hidden = false;
+  requestAnimationFrame(() => $('#sheet').classList.add('open'));
+}
+
+function closeSheet() {
+  const s = $('#sheet');
+  s.classList.remove('open');
+  setTimeout(() => { s.hidden = true; }, 180);
+}
+$('#sheet').addEventListener('click', (e) => { if (e.target === $('#sheet')) closeSheet(); });
+$('#sheet-close').addEventListener('click', closeSheet);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+
+/* ================= вкладка «Профиль» — данные из бота (Mini App) ================= */
+let meCache = null;
+let meLoading = false;
+
+async function loadMe() {
+  if (meCache) { renderMe(meCache); return; }
+  if (meLoading) return;
+  meLoading = true;
+  const box = $('#me-box');
+  box.innerHTML = skelHTML('Загружаем профиль…');
+  try {
+    const wa = window.Telegram && window.Telegram.WebApp;
+    const initData = wa ? wa.initData : '';
+    if (!initData) {
+      const pub = await fetch('/api/public').then((r) => r.json()).catch(() => null);
+      const uname = pub && pub.bot_username;
+      box.innerHTML = '<div class="stub"><b>Откройте через бота</b>' +
+        (uname
+          ? 'Нажмите «Меню» у бота <a style="color:#6EA8FF" href="https://t.me/' + esc(uname) + '">@' + esc(uname) + '</a>'
+          : 'Профиль из Telegram доступен, когда приложение открыто из бота (подключите бота в config.json).') +
+        '</div>';
+      return;
+    }
+    const res = await fetch('/api/me', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initData: initData }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      const msgs = {
+        no_bot: 'На сервере не задан bot_token в config.json',
+        bad_signature: 'Подпись initData не прошла проверку',
+        bad_data: 'Пустые данные Telegram',
+        no_user: 'Telegram не передал пользователя',
+      };
+      box.innerHTML = errHTML(msgs[data.error] || ('Ошибка профиля: ' + (data.error || 'unknown')));
+      return;
+    }
+    meCache = data.user;
+    if (wa && wa.expand) { try { wa.expand(); } catch (_) {} }
+    renderMe(meCache);
+  } catch (_) {
+    box.innerHTML = errHTML('Сервер недоступен');
+  } finally {
+    meLoading = false;
+  }
+}
+
+function renderMe(u) {
+  $('#me-box').innerHTML = `
+    <div class="profile-head">
+      ${avatarHTML(u, 'ava-lg')}
+      <div class="pname">${esc(u.name)}</div>
+      <div class="psub">${u.username ? 'пользователь • @' + esc(u.username) : 'скрытый аккаунт'}${u.is_premium ? ' · Premium' : ''}</div>
+      <div class="pid">ID <span>${esc(String(u.id))}</span></div>
+    </div>
+    <button class="btn-primary" id="btn-my-gifts" style="margin-top:16px">Мои подарки</button>
+    <div class="hint" style="margin-top:12px">Данные получены из Telegram через бота — подпись проверяется сервером вашим bot_token.</div>`;
+  $('#btn-my-gifts').addEventListener('click', viewMyGifts);
+}
+
+async function viewMyGifts() {
+  if (!meCache) return;
+  switchTab('search');
+  $('#hero-search').hidden = true;
+  const box = $('#res-search');
+  box.innerHTML = skelHTML('Загружаем ваш профиль…');
+  try {
+    const res = await fetch('/api/user/' + encodeURIComponent(String(meCache.id)));
+    const data = await res.json();
+    if (!data.ok) { box.innerHTML = errHTML(data.message || 'Ошибка'); return; }
+    box.innerHTML = '';
+    openProfile(data);
+  } catch (_) {
+    box.innerHTML = errHTML('Сервер недоступен');
+  }
+}
+
+/* ================= init ================= */
+bindSearch('search');
+bindSearch('owners');
+switchTab('search');
+</script>
+</body>
+</html>

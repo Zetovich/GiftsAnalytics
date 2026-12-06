@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+telethon_worker.py — CLI-воркер для server.js.
+
+Подключается к Telegram через готовую авторизованную сессию `session.session`,
+получает пользователя и его сохранённые (звёздные) подарки через
+payments.getSavedStarGifts и печатает ОДНУ строку JSON в stdout.
+
+Использование:
+    python3 telethon_worker.py profile --query="@username|123456" [--hidden] [--mock]
+
+Флаг --hidden  -> метод вызывается БЕЗ exclude_unsaved/exclude_saved
+                  (оба флага в False), т.е. запрашиваются и СКРЫТЫЕ подарки
+                  (не закреплённые на профиле). Отделяются по флагу `unsaved`
+                  у каждого savedStarGift.
+
+Ответы воркера (stdout):
+    {"ok": true,  "user": {...}, "counts": {...}, "gifts": {"saved": [...], "hidden": [...] | null}}
+    {"ok": false, "error": "code", "message": "текст"}
+
+Коды ошибок: no_credentials | no_session | session_not_authorized | not_found |
+             bad_query | old_telethon | worker_error | timeout
+
+Зависимости:            pip install -U telethon
+Переменные окружения:   TG_API_ID, TG_API_HASH  (или файл config.json в корне)
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(ROOT, "cache")
+AVATAR_DIR = os.path.join(CACHE_DIR, "avatars")
+GIFT_DIR = os.path.join(CACHE_DIR, "gifts")
+
+# Библиотеки лежат прямо в проекте (vendor/ — распаковывается сервером
+# из vendor.zip при запуске), поэтому pip install на хостинге не нужен.
+_VENDOR = os.path.join(ROOT, "vendor")
+if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
+    sys.path.insert(0, _VENDOR)
+
+PAGE_LIMIT = 50          # подарков на один вызов getSavedStarGifts
+MAX_GIFTS = 200          # общий лимит на профиль (страниц пагинации не более 4)
+MAX_SENDER_AVATARS = 40  # сколько аватарок отправителей качаем за один запуск
+TIME_BUDGET = 50.0       # мягкий бюджет времени (Node убивает процесс позже)
+
+# Telegram отдаёт скрытые (unsaved) подарки только для собственного аккаунта —
+# для чужих профилей сервер вернёт только закреплённые, это ограничение API.
+EXCLUDE_HOSTED = False   # hosted-коллекции не трогаем
+
+
+class WorkerError(Exception):
+    """Ошибка с машиночитаемым кодом для JSON-ответа."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    sys.stdout.flush()
+
+
+# --------------------------------------------------------------------------
+# Вспомогательные функции
+# --------------------------------------------------------------------------
+
+def read_config():
+    """config.json из корня проекта (если есть)."""
+    cfg_path = os.path.join(ROOT, "config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            log("config.json parse error:", exc)
+    return {}
+
+
+def credentials():
+    """api_id / api_hash из окружения или config.json."""
+    api_id = os.getenv("TG_API_ID")
+    api_hash = os.getenv("TG_API_HASH")
+    if not api_id or not api_hash:
+        cfg = read_config()
+        api_id = api_id or cfg.get("api_id")
+        api_hash = api_hash or cfg.get("api_hash")
+    return api_id, api_hash
+
+
+def sniff_ext(data):
+    """Определяем расширение по магическим байтам."""
+    if not data:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    return ".bin"
+
+
+def status_text(st):
+    name = type(st).__name__ if st is not None else ""
+    if name == "UserStatusOnline":
+        return "онлайн"
+    if name == "UserStatusRecently":
+        return "был(а) недавно"
+    if name == "UserStatusOffline":
+        was = getattr(st, "was_online", None)
+        if was:
+            return "был(а) " + was.strftime("%d.%m.%y")
+        return None
+    if name == "UserStatusLastWeek":
+        return "заходил(а) на этой неделе"
+    if name == "UserStatusLastMonth":
+        return "заходил(а) в этом месяце"
+    return None
+
+
+def user_json(u):
+    first = (getattr(u, "first_name", None) or "").strip()
+    last = (getattr(u, "last_name", None) or "").strip()
+    name = (first + " " + last).strip() or "Без имени"
+    return {
+        "id": u.id,
+        "first_name": first or None,
+        "last_name": last or None,
+        "name": name,
+        "username": getattr(u, "username", None),
+        "is_premium": bool(getattr(u, "premium", None)),
+        "last_seen": status_text(getattr(u, "status", None)),
+        "photo": None,  # заполняется после скачивания аватарки
+    }
+
+
+def cached_avatar(peer_id):
+    for ext in (".jpg", ".webp", ".png"):
+        path = os.path.join(AVATAR_DIR, "u%d%s" % (peer_id, ext))
+        if os.path.exists(path):
+            return "/cache/avatars/u%d%s" % (peer_id, ext)
+    return None
+
+
+async def download_avatar(client, entity, peer_id):
+    os.makedirs(AVATAR_DIR, exist_ok=True)
+    try:
+        data = await client.download_profile_photo(entity, file=bytes, download_big=True)
+    except Exception as exc:
+        log("avatar %s: %r" % (peer_id, exc))
+        return None
+    if not data:
+        return None
+    ext = sniff_ext(data) or ".jpg"
+    path = os.path.join(AVATAR_DIR, "u%d%s" % (peer_id, ext))
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return "/cache/avatars/u%d%s" % (peer_id, ext)
+
+
+def sticker_alt(doc):
+    """Emoji-альт стикера (DocumentAttributeSticker.alt)."""
+    for a in getattr(doc, "attributes", None) or []:
+        alt = getattr(a, "alt", None)
+        if alt:
+            return alt
+    return None
+
+
+def sender_json(sg, users_map):
+    from telethon.tl.types import PeerUser
+    fid = getattr(sg, "from_id", None)
+    uid = getattr(fid, "user_id", None) if fid is not None else None
+    if uid is not None and uid in users_map:
+        info = user_json(users_map[uid])
+        return {"id": uid, "name": info["name"], "username": info["username"], "avatar": None}
+    return {"id": None, "name": "Скрытый отправитель", "username": None, "avatar": None}
+
+
+def gift_json(sg, users_map):
+    g = getattr(sg, "gift", None)
+    if g is None:
+        return None
+    unique = type(g).__name__ == "StarGiftUnique"
+    msg = getattr(sg, "message", None)
+    text = (getattr(msg, "message", None) or "").strip() or None
+
+    out = {
+        # стабильный ключ инстанса подарка (msg_id для юзеров / saved_id для каналов)
+        "key": str(getattr(sg, "msg_id", None) or getattr(sg, "saved_id", None) or getattr(g, "id", 0)),
+        "gift_id": str(getattr(g, "id", 0)),
+        "kind": "unique" if unique else "regular",
+        "hidden": bool(getattr(sg, "unsaved", None)),
+        "date": getattr(sg, "date", None),
+        "text": text,
+        "from": sender_json(sg, users_map),
+        "img": None,
+        "emoji": None,
+        "name": None,
+        "num": None,
+        "slug": None,
+        "stars": None,
+        "convert_stars": None,
+    }
+
+    if unique:
+        # цена: сначала цена перепродажи в звёздах, затем value_amount (XTR)
+        stars = None
+        for amt in getattr(g, "resell_amount", None) or []:
+            if type(amt).__name__ == "StarsAmount":
+                a = getattr(amt, "amount", 0)
+                if a and a > 0:
+                    stars = int(a)
+                    break
+        if stars is None and getattr(g, "value_currency", None) == "XTR":
+            stars = getattr(g, "value_amount", None)
+        out["name"] = getattr(g, "title", None) or "Collectible"
+        out["num"] = getattr(g, "num", None)
+        out["slug"] = getattr(g, "slug", None)
+        out["stars"] = stars
+        # картинка коллекционного подарка — документ из атрибута "модель"
+        for attr in getattr(g, "attributes", None) or []:
+            if type(attr).__name__ == "StarGiftAttributeModel":
+                out["_doc"] = getattr(attr, "document", None)
+                break
+    else:
+        convert = getattr(sg, "convert_stars", None)
+        out["name"] = getattr(g, "title", None) or "Подарок"
+        out["stars"] = int(getattr(g, "stars", 0) or 0)
+        out["convert_stars"] = int(convert) if convert else None
+        out["_doc"] = getattr(g, "sticker", None)
+        out["emoji"] = sticker_alt(out["_doc"]) or "🎁"
+    return out
+
+
+async def save_gift_image(client, doc, base_name):
+    """Скачивает картинку подарка в cache/gifts/<gift_id>.<ext> (с кэшем на диске)."""
+    os.makedirs(GIFT_DIR, exist_ok=True)
+    for ext in (".webp", ".jpg", ".png", ".webm", ".bin"):
+        path = os.path.join(GIFT_DIR, base_name + ext)
+        if os.path.exists(path):
+            return "/cache/gifts/" + base_name + ext
+
+    mime = getattr(doc, "mime_type", "") or ""
+    data = None
+    if mime in ("video/webm", "application/x-tgsticker"):
+        # видео-стикеры и tgs: берём кадр-превью из thumbnails
+        thumbs = getattr(doc, "thumbs", None) or []
+        for idx in (len(thumbs) - 1, 0):
+            if idx >= 0:
+                try:
+                    data = await client.download_media(doc, file=bytes, thumb=idx)
+                except Exception as exc:
+                    log("thumb %s: %r" % (base_name, exc))
+                    data = None
+                if data:
+                    break
+    if data is None:
+        try:
+            data = await client.download_media(doc, file=bytes)
+        except Exception as exc:
+            log("media %s: %r" % (base_name, exc))
+            return None
+    if not data:
+        return None
+    ext = sniff_ext(data) or ".bin"
+    path = os.path.join(GIFT_DIR, base_name + ext)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return "/cache/gifts/" + base_name + ext
+
+
+# --------------------------------------------------------------------------
+# Основная логика
+# --------------------------------------------------------------------------
+
+async def resolve_user(client, query):
+    from telethon.tl.types import User
+
+    q = (query or "").strip()
+    m = re.match(r"^(?:https?://)?(?:www\.)?t\.me/(\w{3,64})$", q, re.I)
+    if m:
+        q = "@" + m.group(1)
+
+    # чисто числовой запрос = telegram id
+    if re.fullmatch(r"\d{4,20}", q):
+        try:
+            res = await client.get_users(int(q))
+        except Exception:
+            raise WorkerError("not_found", "Пользователь с ID %s не найден или недоступен" % q)
+        return res[0] if isinstance(res, list) else res
+
+    uname = q.lstrip("@").strip()
+    if not uname:
+        raise WorkerError("bad_query", "Пустой запрос")
+    try:
+        entity = await client.get_entity(uname)
+    except Exception:
+        raise WorkerError("not_found", "Пользователь @%s не найден" % uname)
+    if not isinstance(entity, User):
+        raise WorkerError("not_found", "@%s — это %s, а не пользователь" % (uname, type(entity).__name__))
+    return entity
+
+
+def gift_key(sg):
+    return (
+        getattr(sg, "msg_id", None),
+        getattr(sg, "saved_id", None),
+        getattr(getattr(sg, "gift", None), "id", None),
+    )
+
+
+async def cmd_profile(query, include_hidden):
+    api_id, api_hash = credentials()
+    if not api_id or not api_hash:
+        raise WorkerError(
+            "no_credentials",
+            "Не заданы TG_API_ID / TG_API_HASH (переменные окружения или config.json)",
+        )
+
+    session_name = os.getenv("TG_SESSION", "session")
+    session_path = os.path.join(ROOT, session_name + ".session")
+    session_string = (os.getenv("TG_SESSION_STRING") or "").strip()
+    if not session_string:
+        session_string = (read_config().get("session_string") or "").strip()
+    if not os.path.exists(session_path) and not session_string:
+        raise WorkerError(
+            "no_session",
+            "Файл %s не найден в корне проекта (или задайте переменную TG_SESSION_STRING)"
+            % os.path.basename(session_path),
+        )
+
+    try:
+        from telethon import TelegramClient
+        from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+        from telethon.tl.types import InputUser
+    except ImportError:
+        raise WorkerError("old_telethon", "Установите свежий Telethon: pip install -U telethon")
+
+    deadline = time.monotonic() + TIME_BUDGET
+    if not os.path.exists(session_path) and session_string:
+        # сессия передана переменной окружения TG_SESSION_STRING (удобно для Render)
+        from telethon.sessions import StringSession
+
+        client = TelegramClient(StringSession(session_string), int(api_id), api_hash)
+    else:
+        client = TelegramClient(session_path, int(api_id), api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise WorkerError("session_not_authorized", "Сессия не авторизована")
+
+        user = await resolve_user(client, query)
+        users_map = {user.id: user}
+        uj = user_json(user)
+        uj["photo"] = cached_avatar(user.id)
+        if not uj["photo"] and time.monotonic() < deadline:
+            uj["photo"] = await download_avatar(client, user, user.id)
+
+        async def fetch_batch(exclude_unsaved, exclude_saved):
+            """Пагинация payments.getSavedStarGifts."""
+            items = []
+            offset = ""
+            while len(items) < MAX_GIFTS and time.monotonic() < deadline:
+                kwargs = {
+                    "peer": InputUser(
+                        user_id=user.id,
+                        access_hash=getattr(user, "access_hash", 0) or 0,
+                    ),
+                    "offset": offset,
+                    "limit": PAGE_LIMIT,
+                }
+                if exclude_unsaved:
+                    kwargs["exclude_unsaved"] = True   # исключить НЕ закреплённые
+                if exclude_saved:
+                    kwargs["exclude_saved"] = True     # исключить закреплённые
+                try:
+                    res = await client(GetSavedStarGiftsRequest(**kwargs))
+                except TypeError as exc:
+                    raise WorkerError("old_telethon", "Telethon не знает getSavedStarGifts: %s" % exc)
+                for u in getattr(res, "users", None) or []:
+                    users_map.setdefault(u.id, u)
+                batch = list(getattr(res, "gifts", None) or [])
+                seen = {gift_key(x) for x in items}
+                items.extend(x for x in batch if gift_key(x) not in seen)
+                nxt = getattr(res, "next_offset", None)
+                if not nxt:
+                    break
+                offset = nxt
+            return items
+
+        saved_j, hidden_j = [], []
+        if include_hidden:
+            # ТУМБЛЕР «СКРЫТЫЕ» ВКЛЮЧЁН: вызов БЕЗ exclude-флагов (оба False) —
+            # приходят и закреплённые, и скрытые. Разделяем по флагу `unsaved`.
+            for sg in await fetch_batch(exclude_unsaved=False, exclude_saved=False):
+                gj = gift_json(sg, users_map)
+                if gj:
+                    (hidden_j if gj["hidden"] else saved_j).append(gj)
+        else:
+            # обычный просмотр: только закреплённые на профиле
+            for sg in await fetch_batch(exclude_unsaved=True, exclude_saved=False):
+                gj = gift_json(sg, users_map)
+                if gj:
+                    saved_j.append(gj)
+
+        # ---- параллельная загрузка картинок подарков и аватарок отправителей ----
+        sem = asyncio.Semaphore(4)
+
+        async def guarded(fn):
+            if time.monotonic() >= deadline:
+                return
+            try:
+                async with sem:
+                    await fn()
+            except Exception as exc:
+                log("download failed: %r" % exc)
+
+        async def load_gift_image(gj):
+            doc = gj.pop("_doc", None)
+            if doc is None:
+                return
+            url = await save_gift_image(client, doc, gj["gift_id"])
+            if url:
+                gj["img"] = url
+
+        async def load_sender_avatar(gj):
+            frm = gj.get("from") or {}
+            uid = frm.get("id")
+            if not uid or uid not in users_map:
+                return
+            url = cached_avatar(uid) or await download_avatar(client, users_map[uid], uid)
+            if url:
+                frm["avatar"] = url
+
+        tasks = []
+        avatar_done = set()
+        for gj in saved_j + hidden_j:
+            tasks.append(guarded(lambda g=gj: load_gift_image(g)))
+            uid = (gj.get("from") or {}).get("id")
+            if uid and uid not in avatar_done and len(avatar_done) < MAX_SENDER_AVATARS:
+                avatar_done.add(uid)
+                tasks.append(guarded(lambda g=gj: load_sender_avatar(g)))
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        saved_j.sort(key=lambda g: g["date"] or 0, reverse=True)
+        hidden_j.sort(key=lambda g: g["date"] or 0, reverse=True)
+        return {
+            "ok": True,
+            "user": uj,
+            "counts": {"saved": len(saved_j), "hidden": len(hidden_j)},
+            "gifts": {"saved": saved_j, "hidden": hidden_j if include_hidden else None},
+        }
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Демо-данные (режим --mock) — позволяют разрабатывать фронт без Telethon
+# --------------------------------------------------------------------------
+
+def mock_profile(query, include_hidden):
+    def ts(y, m, d, hh=12):
+        return int(datetime(y, m, d, hh, tzinfo=timezone.utc).timestamp())
+
+    vasya = {"id": 4213301, "name": "Vasya", "username": "vasyamain", "avatar": None}
+    clown = {"id": 9901, "name": "#cl0wn:]#", "username": None, "avatar": None}
+    anon = {"id": None, "name": "Скрытый отправитель", "username": None, "avatar": None}
+
+    def gift(idx, kind, name, stars, emoji, frm, date, text=None,
+             hidden=False, num=None, slug=None, convert=None):
+        return {
+            "key": "mock-%d" % idx,
+            "gift_id": "mock-%d" % idx,
+            "kind": kind,
+            "name": name,
+            "stars": stars,
+            "emoji": emoji,
+            "from": frm,
+            "date": ts(*date),
+            "text": text,
+            "hidden": hidden,
+            "num": num,
+            "slug": slug,
+            "convert_stars": convert,
+            "img": None,
+        }
+
+    saved = [
+        gift(1, "regular", "Gift", 25, "🎁", clown, (2026, 11, 21), "ты очень нишевый бро🤫", convert=21),
+        gift(2, "regular", "Heart", 15, "💝", vasya, (2026, 11, 24)),
+        gift(3, "regular", "Heart", 15, "💝", vasya, (2026, 11, 25)),
+        gift(4, "regular", "Heart", 15, "💝", anon, (2026, 11, 26)),
+        gift(5, "regular", "Teddy Bear", 15, "🧸", vasya, (2026, 11, 27)),
+        gift(6, "regular", "Teddy Bear", 15, "🧸", anon, (2026, 11, 28)),
+        gift(7, "regular", "Rose", 25, "🌹", vasya, (2026, 11, 29)),
+        gift(8, "regular", "Rose", 25, "🌹", clown, (2026, 11, 30)),
+        gift(9, "unique", "Plush Pepe", 7048, "🐸", vasya, (2026, 12, 1), num=88, slug="plush-pepe-88"),
+    ]
+    hidden = [
+        gift(10, "regular", "Heart", 15, "💝", anon, (2026, 11, 22), hidden=True),
+        gift(11, "regular", "Gift", 25, "🎁", vasya, (2026, 11, 23), hidden=True, convert=21),
+    ]
+    user = {
+        "id": 6668784806,
+        "first_name": "5минутдосмерти",
+        "last_name": None,
+        "name": "5минутдосмерти",
+        "username": "vk_only",
+        "is_premium": True,
+        "photo": None,
+        "last_seen": "был(а) 01.12.26",
+    }
+    return {
+        "ok": True,
+        "mock": True,
+        "user": user,
+        "counts": {"saved": len(saved), "hidden": len(hidden)},
+        "gifts": {"saved": saved, "hidden": hidden if include_hidden else None},
+    }
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+    ap = argparse.ArgumentParser(description="Telethon worker: профиль + сохранённые подарки")
+    ap.add_argument("command", choices=["profile"], help="что сделать")
+    ap.add_argument("--query", required=True, help="@username, telegram id или ссылка t.me")
+    ap.add_argument("--hidden", action="store_true", help="запросить и скрытые (unsaved) подарки")
+    ap.add_argument("--mock", action="store_true", help="демо-данные без подключения к Telegram")
+    args = ap.parse_args()
+
+    try:
+        if args.mock:
+            payload = mock_profile(args.query, args.hidden)
+        else:
+            payload = asyncio.run(cmd_profile(args.query, args.hidden))
+        emit(payload)
+    except WorkerError as exc:
+        emit({"ok": False, "error": exc.code, "message": exc.message})
+    except Exception as exc:
+        log("worker crashed: %r" % exc)
+        emit({"ok": False, "error": "worker_error", "message": str(exc) or type(exc).__name__})
+
+
+if __name__ == "__main__":
+    main()
